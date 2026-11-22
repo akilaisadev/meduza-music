@@ -23,6 +23,38 @@ static DISK_CACHE_LOADED: std::sync::atomic::AtomicBool =
 // CPU overload source.
 static RESOLVE_SEM: Semaphore = Semaphore::new(3);
 
+/// Longest a single yt-dlp resolve may take. Without a cap a stuck run kept the
+/// track in "Loading" for a minute or more; past this, the run is killed and the
+/// user gets an error they can retry (a retry is often served from the cache).
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(40);
+
+/// Runs `cmd` and returns its output, or `None` if it is still running after
+/// `deadline` (the process is killed).
+fn run_with_deadline(mut cmd: Command, deadline: Duration) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if started.elapsed() >= deadline {
+                    println!("[StreamResolver] yt-dlp exceeded {:?}; killed", deadline);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 const URL_CACHE_MAX: usize = 1024;
 const URL_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
 
@@ -283,20 +315,21 @@ impl StreamResolver {
 
         // 1. FAST DIRECT RESOLUTION (~0.4s - 0.6s instant load!)
         let mut fast_cmd = Self::yt_dlp_cmd();
-        if let Ok(output) = fast_cmd
-            .args([
-                "-f", format_arg,
-                "--no-warnings",
-                "--quiet",
-                "--no-playlist",
-                // YouTube now requires a JS runtime for some formats.
-                "--js-runtimes", "node",
-                "--socket-timeout", "5",
-                "--get-url",
-                &url,
-            ])
-            .output()
-        {
+        fast_cmd.args([
+            "-f", format_arg,
+            "--no-warnings",
+            "--quiet",
+            "--no-playlist",
+            // YouTube now requires a JS runtime for some formats.
+            "--js-runtimes", "node",
+            "--socket-timeout", "5",
+            // Retries back off with sleeps; one retry is enough for playback.
+            "--retries", "1",
+            "--extractor-retries", "1",
+            "--get-url",
+            &url,
+        ]);
+        if let Some(output) = run_with_deadline(fast_cmd, RESOLVE_DEADLINE) {
             if output.status.success() {
                 let raw = String::from_utf8_lossy(&output.stdout);
                 let stream_url = raw.lines()
