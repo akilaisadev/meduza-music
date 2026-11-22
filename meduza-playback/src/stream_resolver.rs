@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::thread;
@@ -22,11 +23,31 @@ static DISK_CACHE_LOADED: std::sync::atomic::AtomicBool =
 // an unbounded number of simultaneous preloader/racer/warmer calls was a major
 // CPU overload source.
 static RESOLVE_SEM: Semaphore = Semaphore::new(3);
+/// Hover-prefetch runs are background work: at most one at a time.
+static PREFETCH_SEM: Semaphore = Semaphore::new(1);
+/// Number of user-initiated resolves currently running.
+static PLAY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Longest a single yt-dlp resolve may take. Without a cap a stuck run kept the
-/// track in "Loading" for a minute or more; past this, the run is killed and the
+/// Marks a user-initiated resolve as running for its lifetime.
+struct PlayActive;
+
+impl PlayActive {
+    fn enter() -> Self {
+        PLAY_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        PlayActive
+    }
+}
+
+impl Drop for PlayActive {
+    fn drop(&mut self) {
+        PLAY_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Longest a single yt-dlp resolve may take. A stuck run would otherwise leave
+/// the track in "Loading" indefinitely; past this, the run is killed and the
 /// user gets an error they can retry (a retry is often served from the cache).
-const RESOLVE_DEADLINE: Duration = Duration::from_secs(40);
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Runs `cmd` and returns its output, or `None` if it is still running after
 /// `deadline` (the process is killed).
@@ -266,6 +287,7 @@ impl StreamResolver {
         if let Some(url) = Self::cached_for(video_id, quality) {
             return Some(url);
         }
+        let _active = PlayActive::enter();
         Self::resolve_uncached(video_id, quality)
     }
 
@@ -284,7 +306,12 @@ impl StreamResolver {
         }
         let video_id = video_id.to_string();
         thread::spawn(move || {
-            let _ = Self::get_audio_url(&video_id, quality);
+            // One prefetch at a time, and none while the user's pick is resolving:
+            // extra yt-dlp runs compete for the same CPU and make that pick time out.
+            let _single = PREFETCH_SEM.acquire();
+            if PLAY_ACTIVE.load(Ordering::SeqCst) == 0 {
+                let _ = Self::get_audio_url(&video_id, quality);
+            }
             in_flight().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         });
     }
