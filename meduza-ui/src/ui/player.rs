@@ -1,13 +1,13 @@
 //! Bottom player bar and the queue drawer.
 
-use eframe::egui::{self, Align2, Color32, Layout, Rect, Rounding, Sense, Stroke};
+use eframe::egui::{self, Align2, Color32, Layout, Pos2, Rect, Rounding, Sense, Stroke};
 use eframe::egui::{pos2, vec2, RichText};
 
 use meduza_core::innertube::TrackItem;
 use meduza_playback::playback_manager::{PlaybackState, RepeatMode};
 
 use super::icons::{self, Icon};
-use super::widgets::{self, bar, icon_button};
+use super::widgets::{self, bar, icon_button, overlay_icon};
 use super::{fit_chars, fmt_time, trunc, Action, Cx, UiState};
 use crate::theme::*;
 
@@ -31,155 +31,177 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut UiState, now: Option<&Track
         .map(|s| matches!(*s, PlaybackState::Loading))
         .unwrap_or(false);
 
-    let w = full.width();
-    let left_w = (w * 0.28).clamp(220.0, 400.0);
-    let right_w = (w * 0.27).clamp(230.0, 340.0);
-    let center_w = (w - left_w - right_w).max(260.0);
-    let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
-    let center = Rect::from_min_size(pos2(full.left() + left_w, full.top()), vec2(center_w, full.height()));
-    let right = Rect::from_min_size(pos2(center.right(), full.top()), vec2(full.width() - left_w - center_w, full.height()));
+    // Both side columns have the same width, so the centre column's midpoint is
+    // the window's midpoint and the transport is centred whatever the sides hold.
+    let side = (full.width() * 0.25).clamp(230.0, 360.0);
+    let left = Rect::from_min_size(full.min, vec2(side, full.height()));
+    let right = Rect::from_min_size(pos2(full.right() - side, full.top()), vec2(side, full.height()));
+    let mid_y = full.center().y;
 
-    // ── Left: now playing summary ──────────────────────────────────────────
-    ui.allocate_ui_at_rect(left.shrink2(vec2(18.0, 0.0)), |ui| {
-        ui.horizontal_centered(|ui| {
-            let (art_rect, art_resp) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::click());
-            match now {
-                Some(track) => {
-                    widgets::art(ui, cx, &track.media_id, &track.thumbnail_url, art_rect, RADIUS_SM);
-                    if art_resp.clicked() {
-                        cx.push(Action::ShowNowPlaying(true));
-                    }
-                    art_resp.on_hover_text("Open full-screen player");
-                }
-                None => {
-                    ui.painter().rect_filled(art_rect, Rounding::same(RADIUS_SM), SURFACE_PRESS);
-                    icons::paint(ui.painter(), art_rect.shrink(16.0), Icon::Lyrics, T_DIM);
-                }
-            }
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.add_space(10.0);
-                match now {
-                    Some(track) => {
-                        let text_w = left_w - 150.0;
-                        ui.label(
-                            RichText::new(trunc(&track.title, fit_chars(text_w, TEXT_MD)))
-                                .color(if cx.playing { cx.accent } else { T_PRI })
-                                .font(font(TEXT_MD))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(trunc(&track.artist, fit_chars(text_w, TEXT_SM)))
-                                .color(T_SEC)
-                                .font(font(TEXT_SM)),
-                        );
-                    }
-                    None => {
-                        ui.label(RichText::new("Nothing playing").color(T_DIM).font(font(TEXT_MD)));
-                        ui.label(RichText::new("Pick a song to start").color(T_DIM).font(font(TEXT_SM)));
-                    }
-                }
-            });
-            if let Some(track) = now {
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    let liked = cx.is_liked(&track.media_id);
-                    let icon = if liked { Icon::Heart } else { Icon::HeartOutline };
-                    let color = if liked { LIKE } else { T_SEC };
-                    let tip = if liked { "Remove from Liked" } else { "Save to Liked" };
-                    if icon_button(ui, icon, 30.0, color, tip).clicked() {
-                        cx.push(Action::ToggleLike(track.clone()));
-                    }
-                });
-            }
-        });
-    });
-
-    // ── Centre: transport + seek ───────────────────────────────────────────
-    ui.allocate_ui_at_rect(center.shrink2(vec2(24.0, 0.0)), |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let shuffle_color = if shuffle { cx.accent } else { T_DIM };
-                if icon_button(ui, Icon::Shuffle, 30.0, shuffle_color, "Shuffle").clicked() {
-                    cx.push(Action::ToggleShuffle);
-                }
-                if icon_button(ui, Icon::Prev, 34.0, T_PRI, "Previous").clicked() {
-                    cx.push(Action::SkipPrev);
-                }
-                if play_button(ui, cx, loading) {
-                    cx.push(Action::TogglePause);
-                }
-                if icon_button(ui, Icon::Next, 34.0, T_PRI, "Next").clicked() {
-                    cx.push(Action::SkipNext);
-                }
-                let (icon, color, tip) = match repeat {
-                    RepeatMode::Off => (Icon::Repeat, T_DIM, "Repeat off"),
-                    RepeatMode::All => (Icon::Repeat, cx.accent, "Repeat all"),
-                    RepeatMode::One => (Icon::RepeatOne, cx.accent, "Repeat one"),
-                };
-                if icon_button(ui, icon, 30.0, color, tip).clicked() {
-                    cx.push(Action::ToggleRepeat);
-                }
-            });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let label_w = 52.0;
-                let bar_w = (center.width() - 48.0 - label_w * 2.0 - 16.0).max(120.0);
-                ui.add_sized(vec2(label_w, 16.0), egui::Label::new(time_text(pos)));
-                let ratio = if dur > 0.0 { pos / dur } else { 0.0 };
-                if let Some(frac) = bar(ui, bar_w, ratio, cx.accent) {
-                    if dur > 0.0 {
-                        cx.push(Action::Seek(frac * dur));
-                    }
-                }
-                ui.add_sized(vec2(label_w, 16.0), egui::Label::new(time_text(dur)));
-            });
-        });
-    });
-
-    // ── Right: queue, full-screen, volume ──────────────────────────────────
-    ui.allocate_ui_at_rect(right.shrink2(vec2(18.0, 0.0)), |ui| {
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            let queue_color = if st.show_queue { cx.accent } else { T_SEC };
-            if icon_button(ui, Icon::Queue, 30.0, queue_color, "Queue").clicked() {
-                st.show_queue = !st.show_queue;
-            }
-            if icon_button(ui, Icon::Expand, 30.0, T_SEC, "Full-screen player").clicked() {
+    // ── Left: artwork, title, like ─────────────────────────────────────────
+    let art_rect = Rect::from_min_size(pos2(left.left() + 18.0, mid_y - 28.0), vec2(56.0, 56.0));
+    match now {
+        Some(track) => {
+            widgets::art(ui, cx, &track.media_id, &track.thumbnail_url, art_rect, RADIUS_SM);
+            let art_resp = ui.interact(art_rect, egui::Id::new("player_art"), Sense::click());
+            if art_resp.clicked() {
                 cx.push(Action::ShowNowPlaying(true));
             }
-            let muted = volume <= 0.5;
-            let vol_icon = if muted { Icon::Mute } else { Icon::Volume };
-            if icon_button(ui, vol_icon, 30.0, T_SEC, if muted { "Unmute" } else { "Mute" }).clicked() {
-                if muted {
-                    cx.push(Action::SetVolume(st.volume_before_mute.max(10.0)));
-                } else {
-                    cx.push(Action::SetVolume(0.0));
-                }
+            art_resp.on_hover_text("Open full-screen player");
+        }
+        None => {
+            ui.painter().rect_filled(art_rect, Rounding::same(RADIUS_SM), SURFACE_PRESS);
+            icons::paint(ui.painter(), art_rect.shrink(16.0), Icon::Lyrics, T_DIM);
+        }
+    }
+
+    let text_x = art_rect.right() + 12.0;
+    let text_w = left.right() - text_x - 50.0;
+    let painter = ui.painter();
+    match now {
+        Some(track) => {
+            let title_color = if cx.playing { cx.accent } else { T_PRI };
+            painter.text(
+                pos2(text_x, mid_y - 12.0),
+                Align2::LEFT_CENTER,
+                trunc(&track.title, fit_chars(text_w, TEXT_MD)),
+                font(TEXT_MD),
+                title_color,
+            );
+            painter.text(
+                pos2(text_x, mid_y + 10.0),
+                Align2::LEFT_CENTER,
+                trunc(&track.artist, fit_chars(text_w, TEXT_SM)),
+                font(TEXT_SM),
+                T_SEC,
+            );
+            let liked = cx.is_liked(&track.media_id);
+            let heart_rect = Rect::from_center_size(pos2(left.right() - 28.0, mid_y), vec2(32.0, 32.0));
+            let icon = if liked { Icon::Heart } else { Icon::HeartOutline };
+            let color = if liked { LIKE } else { T_SEC };
+            let tip = if liked { "Remove from Liked" } else { "Save to Liked" };
+            if overlay_icon(ui, heart_rect, egui::Id::new("player_like"), icon, color, tip).clicked() {
+                cx.push(Action::ToggleLike(track.clone()));
             }
-            ui.add_space(4.0);
-            if let Some(frac) = bar(ui, 110.0, volume / 100.0, cx.accent) {
-                cx.push(Action::SetVolume(frac * 100.0));
+        }
+        None => {
+            painter.text(
+                pos2(text_x, mid_y - 12.0),
+                Align2::LEFT_CENTER,
+                "Nothing playing",
+                font(TEXT_MD),
+                T_DIM,
+            );
+            painter.text(
+                pos2(text_x, mid_y + 10.0),
+                Align2::LEFT_CENTER,
+                "Pick a song to start",
+                font(TEXT_SM),
+                T_DIM,
+            );
+        }
+    }
+
+    // ── Centre: transport row above the seek bar ───────────────────────────
+    let cx_mid = full.center().x;
+    let row1_y = full.top() + 34.0;
+    let row2_y = full.top() + 70.0;
+
+    let transport = |ui: &mut egui::Ui, dx: f32, icon: Icon, color: Color32, tip: &str, id: &str| {
+        let r = Rect::from_center_size(pos2(cx_mid + dx, row1_y), vec2(40.0, 40.0));
+        overlay_icon(ui, r, egui::Id::new(id), icon, color, tip).clicked()
+    };
+    let shuffle_color = if shuffle { cx.accent } else { T_DIM };
+    if transport(ui, -136.0, Icon::Shuffle, shuffle_color, "Shuffle", "t_shuffle") {
+        cx.push(Action::ToggleShuffle);
+    }
+    if transport(ui, -80.0, Icon::Prev, T_PRI, "Previous", "t_prev") {
+        cx.push(Action::SkipPrev);
+    }
+    if play_at(ui, cx, pos2(cx_mid, row1_y), loading) {
+        cx.push(Action::TogglePause);
+    }
+    if transport(ui, 80.0, Icon::Next, T_PRI, "Next", "t_next") {
+        cx.push(Action::SkipNext);
+    }
+    let (rep_icon, rep_color, rep_tip) = match repeat {
+        RepeatMode::Off => (Icon::Repeat, T_DIM, "Repeat off"),
+        RepeatMode::All => (Icon::Repeat, cx.accent, "Repeat all"),
+        RepeatMode::One => (Icon::RepeatOne, cx.accent, "Repeat one"),
+    };
+    if transport(ui, 136.0, rep_icon, rep_color, rep_tip, "t_repeat") {
+        cx.push(Action::ToggleRepeat);
+    }
+
+    let bar_w = (full.width() - 2.0 * side - 140.0).clamp(200.0, 640.0);
+    let bar_rect = Rect::from_center_size(pos2(cx_mid, row2_y), vec2(bar_w, 18.0));
+    let painter = ui.painter();
+    painter.text(
+        pos2(bar_rect.left() - 10.0, row2_y),
+        Align2::RIGHT_CENTER,
+        fmt_time(pos),
+        font(TEXT_XS),
+        T_DIM,
+    );
+    painter.text(
+        pos2(bar_rect.right() + 10.0, row2_y),
+        Align2::LEFT_CENTER,
+        fmt_time(dur),
+        font(TEXT_XS),
+        T_DIM,
+    );
+    let ratio = if dur > 0.0 { pos / dur } else { 0.0 };
+    ui.allocate_ui_at_rect(bar_rect, |ui| {
+        if let Some(frac) = bar(ui, bar_w, ratio, cx.accent) {
+            if dur > 0.0 {
+                cx.push(Action::Seek(frac * dur));
             }
-        });
+        }
+    });
+
+    // ── Right: queue, full-screen, volume (anchored to the right edge) ─────
+    let queue_color = if st.show_queue { cx.accent } else { T_SEC };
+    let queue_x = right.right() - 28.0;
+    if overlay_icon(ui, Rect::from_center_size(pos2(queue_x, mid_y), vec2(32.0, 32.0)), egui::Id::new("r_queue"), Icon::Queue, queue_color, "Queue").clicked() {
+        st.show_queue = !st.show_queue;
+    }
+    let expand_x = queue_x - 40.0;
+    if overlay_icon(ui, Rect::from_center_size(pos2(expand_x, mid_y), vec2(32.0, 32.0)), egui::Id::new("r_expand"), Icon::Expand, T_SEC, "Full-screen player").clicked() {
+        cx.push(Action::ShowNowPlaying(true));
+    }
+    let muted = volume <= 0.5;
+    let vol_icon = if muted { Icon::Mute } else { Icon::Volume };
+    let vol_x = expand_x - 40.0;
+    if overlay_icon(ui, Rect::from_center_size(pos2(vol_x, mid_y), vec2(32.0, 32.0)), egui::Id::new("r_mute"), vol_icon, T_SEC, if muted { "Unmute" } else { "Mute" }).clicked() {
+        if muted {
+            cx.push(Action::SetVolume(st.volume_before_mute.max(10.0)));
+        } else {
+            cx.push(Action::SetVolume(0.0));
+        }
+    }
+    let vol_w = 110.0;
+    let vol_rect = Rect::from_min_max(
+        pos2(vol_x - 16.0 - vol_w, mid_y - 9.0),
+        pos2(vol_x - 16.0, mid_y + 9.0),
+    );
+    ui.allocate_ui_at_rect(vol_rect, |ui| {
+        if let Some(frac) = bar(ui, vol_w, volume / 100.0, cx.accent) {
+            cx.push(Action::SetVolume(frac * 100.0));
+        }
     });
 }
 
-/// Large accent play/pause button. Returns true when clicked.
-fn play_button(ui: &mut egui::Ui, cx: &Cx, loading: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(PLAY_BUTTON, PLAY_BUTTON), Sense::click());
+/// Large accent play/pause button centred on `c`. Returns true when clicked.
+fn play_at(ui: &mut egui::Ui, cx: &Cx, c: Pos2, loading: bool) -> bool {
+    let rect = Rect::from_center_size(c, vec2(PLAY_BUTTON, PLAY_BUTTON));
+    let resp = ui.interact(rect, egui::Id::new("t_play"), Sense::click());
     let hot = ui.ctx().animate_bool(resp.id.with("hot"), resp.hovered());
     let painter = ui.painter();
-    let fill = mix(cx.accent, Color32::WHITE, 0.12 * hot);
-    painter.circle_filled(rect.center(), PLAY_BUTTON / 2.0, fill);
+    painter.circle_filled(rect.center(), PLAY_BUTTON / 2.0, mix(cx.accent, Color32::WHITE, 0.12 * hot));
     let glyph = if cx.playing { Icon::Pause } else { Icon::Play };
     let glyph_color = if loading { mix(BG, T_DIM, 0.5) } else { BG };
     icons::paint(painter, rect.shrink(PLAY_BUTTON * 0.22), glyph, glyph_color);
     resp.on_hover_text(if cx.playing { "Pause" } else { "Play" }).clicked()
-}
-
-
-fn time_text(secs: f32) -> RichText {
-    RichText::new(fmt_time(secs)).font(font(TEXT_XS)).color(T_DIM)
 }
 
 /// Queue drawer: the current track and everything coming up. Click to jump.

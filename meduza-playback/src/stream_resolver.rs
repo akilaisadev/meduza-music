@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::thread;
@@ -22,9 +23,67 @@ static DISK_CACHE_LOADED: std::sync::atomic::AtomicBool =
 // an unbounded number of simultaneous preloader/racer/warmer calls was a major
 // CPU overload source.
 static RESOLVE_SEM: Semaphore = Semaphore::new(3);
+/// Hover-prefetch runs are background work: at most one at a time.
+static PREFETCH_SEM: Semaphore = Semaphore::new(1);
+/// Number of user-initiated resolves currently running.
+static PLAY_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Marks a user-initiated resolve as running for its lifetime.
+struct PlayActive;
+
+impl PlayActive {
+    fn enter() -> Self {
+        PLAY_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        PlayActive
+    }
+}
+
+impl Drop for PlayActive {
+    fn drop(&mut self) {
+        PLAY_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Longest a single yt-dlp resolve may take. A stuck run would otherwise leave
+/// the track in "Loading" indefinitely; past this, the run is killed and the
+/// user gets an error they can retry (a retry is often served from the cache).
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Runs `cmd` and returns its output, or `None` if it is still running after
+/// `deadline` (the process is killed).
+fn run_with_deadline(mut cmd: Command, deadline: Duration) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if started.elapsed() >= deadline {
+                    println!("[StreamResolver] yt-dlp exceeded {:?}; killed", deadline);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
 
 const URL_CACHE_MAX: usize = 1024;
 const URL_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+
+/// Cache keys with a resolve currently running (see `StreamResolver::prefetch`).
+fn in_flight() -> &'static Mutex<std::collections::HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
 
 fn get_url_cache() -> &'static Mutex<UrlCache> {
     URL_CACHE.get_or_init(|| Mutex::new(UrlCache {
@@ -213,17 +272,66 @@ impl StreamResolver {
     /// Resolves a direct audio CDN URL for a given YouTube video ID using yt-dlp.
     /// Uses ultra-fast in-memory caching (~0.001s) and direct resolution (~0.4s).
     pub fn get_audio_url(video_id: &str, quality: meduza_core::settings::AudioQuality) -> Option<String> {
+        if let Some(url) = Self::cached_for(video_id, quality) {
+            return Some(url);
+        }
+        // Background work (preloading, warm-ups) waits its turn behind the
+        // concurrency limit so it never slows down a track the user picked.
+        let _resolve_guard = RESOLVE_SEM.acquire();
+        Self::resolve_uncached(video_id, quality)
+    }
+
+    /// Like `get_audio_url`, but skips the concurrency limit. Used for the track
+    /// the user just picked, which must not queue behind background resolves.
+    pub fn get_audio_url_now(video_id: &str, quality: meduza_core::settings::AudioQuality) -> Option<String> {
+        if let Some(url) = Self::cached_for(video_id, quality) {
+            return Some(url);
+        }
+        let _active = PlayActive::enter();
+        Self::resolve_uncached(video_id, quality)
+    }
+
+    /// Resolves `video_id` in the background so a later play is a cache hit.
+    /// Duplicate requests for the same track are coalesced.
+    pub fn prefetch(video_id: &str, quality: meduza_core::settings::AudioQuality) {
+        if video_id.len() != 11 || Self::cached_for(video_id, quality).is_some() {
+            return;
+        }
+        let key = format!("{}:{:?}", video_id, quality);
+        {
+            let mut inflight = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+        let video_id = video_id.to_string();
+        thread::spawn(move || {
+            // One prefetch at a time, and none while the user's pick is resolving:
+            // extra yt-dlp runs compete for the same CPU and make that pick time out.
+            let _single = PREFETCH_SEM.acquire();
+            if PLAY_ACTIVE.load(Ordering::SeqCst) == 0 {
+                let _ = Self::get_audio_url(&video_id, quality);
+            }
+            in_flight().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        });
+    }
+
+    /// In-memory (or restored disk) cache lookup, validated for freshness.
+    fn cached_for(video_id: &str, quality: meduza_core::settings::AudioQuality) -> Option<String> {
         // IMP-6: Ensure disk cache is loaded on first call this session
         if !DISK_CACHE_LOADED.load(std::sync::atomic::Ordering::SeqCst) {
             Self::load_cache_from_disk();
         }
-
         let cache_key = format!("{}:{:?}", video_id, quality);
-        if let Some(url) = cached_url(&cache_key) {
-            println!("[StreamResolver] 0.001s Cache Hit for {}", video_id);
-            return Some(url);
-        }
+        let url = cached_url(&cache_key)?;
+        println!("[StreamResolver] 0.001s Cache Hit for {}", video_id);
+        Some(url)
+    }
 
+    /// Runs yt-dlp for a track that is not cached. Callers hold any needed permit.
+    fn resolve_uncached(video_id: &str, quality: meduza_core::settings::AudioQuality) -> Option<String> {
+        let cache_key = format!("{}:{:?}", video_id, quality);
+        let started = Instant::now();
         let url = format!("https://www.youtube.com/watch?v={}", video_id);
 
         let format_arg = match quality {
@@ -232,25 +340,23 @@ impl StreamResolver {
             meduza_core::settings::AudioQuality::High      => "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio/best",
         };
 
-        // Bound concurrent yt-dlp processes (CPU overload guard).
-        let _resolve_guard = RESOLVE_SEM.acquire();
-
         // 1. FAST DIRECT RESOLUTION (~0.4s - 0.6s instant load!)
         let mut fast_cmd = Self::yt_dlp_cmd();
-        if let Ok(output) = fast_cmd
-            .args([
-                "-f", format_arg,
-                "--no-warnings",
-                "--quiet",
-                "--no-playlist",
-                // YouTube now requires a JS runtime for some formats.
-                "--js-runtimes", "node",
-                "--socket-timeout", "5",
-                "--get-url",
-                &url,
-            ])
-            .output()
-        {
+        fast_cmd.args([
+            "-f", format_arg,
+            "--no-warnings",
+            "--quiet",
+            "--no-playlist",
+            // YouTube now requires a JS runtime for some formats.
+            "--js-runtimes", "node",
+            "--socket-timeout", "5",
+            // Retries back off with sleeps; one retry is enough for playback.
+            "--retries", "1",
+            "--extractor-retries", "1",
+            "--get-url",
+            &url,
+        ]);
+        if let Some(output) = run_with_deadline(fast_cmd, RESOLVE_DEADLINE) {
             if output.status.success() {
                 let raw = String::from_utf8_lossy(&output.stdout);
                 let stream_url = raw.lines()
@@ -259,7 +365,12 @@ impl StreamResolver {
                     .trim()
                     .to_string();
                 if !stream_url.is_empty() {
-                    println!("[StreamResolver] Fast Resolved (0.5s): {} ({})", settings::redact_url(&stream_url), video_id);
+                    println!(
+                        "[StreamResolver] Resolved in {} ms: {} ({})",
+                        started.elapsed().as_millis(),
+                        settings::redact_url(&stream_url),
+                        video_id
+                    );
                     url_cache_insert(cache_key, (stream_url.clone(), Instant::now()));
                     return Some(stream_url);
                 }
